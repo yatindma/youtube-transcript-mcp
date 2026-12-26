@@ -13,6 +13,10 @@ services:
       - OPENVPN_USER=${NORDVPN_OPENVPN_USER}
       - OPENVPN_PASSWORD=${NORDVPN_OPENVPN_PASSWORD}
       - SERVER_COUNTRIES=${VPN_SERVER_COUNTRIES:-Germany}
+      # Lets the MCP switch to a new IP without a container restart. Loopback only: the
+      # MCP shares this network namespace, nothing else can reach it.
+      - HTTP_CONTROL_SERVER_ADDRESS=127.0.0.1:8000
+      - 'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"apikey","apikey":"${VPN_CONTROL_API_KEY:?set it in .env}"}'
     deploy:
       resources:
         limits:
@@ -63,6 +67,7 @@ services:
         condition: service_healthy
     environment:
       - MCP_DOMAIN=${MCP_DOMAIN}
+      - VPN_CONTROL_API_KEY=${VPN_CONTROL_API_KEY}
     volumes:
       - mcp-youtube-transcript-data:/data
     deploy:
