@@ -1,69 +1,98 @@
-"""Changes the VPN exit IP through gluetun's control server.
+"""Changes the exit IP of a gluetun VPN container through its control server.
 
-The VPN tunnel is restarted inside the running gluetun container. The network namespace
-survives, so the MCP process and the client's open request survive too, and the request
-can be retried on the new IP.
+The tunnel restarts inside the running container, so the MCP process and the client's open
+request survive, and the request can be retried on the new IP.
 """
 
 from __future__ import annotations
 
 import logging
-import os
+import threading
 import time
 
 import requests
 
 logger = logging.getLogger(__name__)
 
+# NordVPN refuses every login of the account for a while (AUTH_FAILED) after too many
+# reconnects, which takes all routes down. So reconnect rarely, and pause after a failure.
 MAX_ROTATIONS_PER_HOUR = 8
-READY_TIMEOUT = 30.0
-
-_rotations: list[float] = []
-
-
-def _call(method: str, path: str, body: dict[str, str] | None = None) -> dict[str, object]:
-    url = os.environ.get("VPN_CONTROL_URL", "http://127.0.0.1:8000")
-    response = requests.request(
-        method, url + path, json=body, headers={"X-API-Key": os.environ["VPN_CONTROL_API_KEY"]}, timeout=15
-    )
-    response.raise_for_status()
-    result: dict[str, object] = response.json()
-    return result
+PAUSE_AFTER_FAILURE = 300.0
+# A good server is online within 5 seconds. Some NordVPN servers never answer, so move on.
+READY_TIMEOUT = 10.0
+MAX_RECONNECTS = 2
 
 
-def _wait_until_online() -> bool:
-    deadline = time.monotonic() + READY_TIMEOUT
-    while time.monotonic() < deadline:
+class Vpn:
+    # Shared by all VPNs, because they share one NordVPN account.
+    paused_until = 0.0
+
+    def __init__(self, control_url: str, api_key: str, proxy_url: str | None = None) -> None:
+        self.generation = 0
+        self._control_url = control_url
+        self._api_key = api_key
+        self._proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        self._rotations: list[float] = []
+        self._lock = threading.Lock()
+
+    def rotate(self, seen_generation: int) -> bool:
+        """Move to a new IP, unless another request already did so since seen_generation."""
+        with self._lock:
+            if self.generation != seen_generation:
+                return True
+            if not self._api_key:
+                logger.warning("no VPN control key is set, cannot change the IP")
+                return False
+            now = time.monotonic()
+            if now < Vpn.paused_until:
+                logger.warning("VPN logins failed recently, keeping the current IP")
+                return False
+            self._rotations = [t for t in self._rotations if now - t < 3600]
+            if len(self._rotations) >= MAX_ROTATIONS_PER_HOUR:
+                logger.warning("hourly VPN rotation limit reached, keeping the current IP")
+                return False
+            self._rotations.append(now)
+            self.generation += 1
+
+            online = False
+            for _ in range(MAX_RECONNECTS):
+                try:
+                    self._reconnect()
+                except requests.RequestException as error:
+                    logger.warning("VPN control call failed: %s", type(error).__name__)
+                    return False
+                online = self._wait_until_online()
+                if online:
+                    break
+                logger.warning("VPN server did not answer, trying another one")
+            if not online:
+                Vpn.paused_until = time.monotonic() + PAUSE_AFTER_FAILURE
+            logger.info("VPN rotated, online=%s, took %.1fs", online, time.monotonic() - now)
+            return online
+
+    def _reconnect(self) -> None:
         try:
-            requests.get("https://www.youtube.com/generate_204", timeout=4).raise_for_status()
-            return True
-        except requests.RequestException:
-            time.sleep(1)
-    return False
-
-
-def rotate_ip() -> bool:
-    """Reconnect the VPN to another server. Returns False when that was not possible."""
-    if not os.environ.get("VPN_CONTROL_API_KEY"):
-        return False
-
-    now = time.monotonic()
-    _rotations[:] = [t for t in _rotations if now - t < 3600]
-    if len(_rotations) >= MAX_ROTATIONS_PER_HOUR:
-        logger.warning("hourly VPN rotation limit reached, keeping the current IP")
-        return False
-    _rotations.append(now)
-
-    try:
-        try:
-            _call("PUT", "/v1/vpn/status", {"status": "stopped"})
+            self._set_status("stopped")
         finally:
             # Always bring the tunnel back, even if the stop call failed.
-            _call("PUT", "/v1/vpn/status", {"status": "running"})
-    except requests.RequestException as error:
-        logger.warning("VPN rotation failed: %s", error)
-        return False
+            self._set_status("running")
 
-    online = _wait_until_online()
-    logger.info("VPN rotated, online=%s, took %.1fs", online, time.monotonic() - now)
-    return online
+    def _set_status(self, status: str) -> None:
+        requests.put(
+            f"{self._control_url}/v1/vpn/status",
+            json={"status": status},
+            headers={"X-API-Key": self._api_key},
+            timeout=10,
+        ).raise_for_status()
+
+    def _wait_until_online(self) -> bool:
+        deadline = time.monotonic() + READY_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                # A plain IP on purpose: a DNS lookup without a tunnel hangs past any timeout.
+                # A dead tunnel behind the proxy answers 5xx or fails, a live one reaches 1.1.1.1.
+                requests.head("https://1.1.1.1/", proxies=self._proxies, timeout=2)
+                return True
+            except requests.RequestException:
+                time.sleep(0.5)
+        return False

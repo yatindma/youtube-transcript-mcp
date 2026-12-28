@@ -17,4 +17,5 @@ EXPOSE 3003
 
 # --response-limit -1 disables pagination: full transcript, never truncated.
 # --allowed-host: mcp-proxy >=0.14 rejects unknown Host headers (HTTP 421); Traefik forwards MCP_DOMAIN.
-ENTRYPOINT ["sh", "-c", "exec mcp-proxy --port 3003 --host 0.0.0.0 --allowed-host \"$MCP_DOMAIN\" -- mcp-youtube-transcript --response-limit -1"]
+# --pass-environment: without it the MCP process never sees VPN_CONTROL_API_KEY.
+ENTRYPOINT ["sh", "-c", "exec mcp-proxy --port 3003 --host 0.0.0.0 --allowed-host \"$MCP_DOMAIN\" --pass-environment -- mcp-youtube-transcript --response-limit -1"]

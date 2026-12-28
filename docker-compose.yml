@@ -17,6 +17,10 @@ services:
       # MCP shares this network namespace, nothing else can reach it.
       - HTTP_CONTROL_SERVER_ADDRESS=127.0.0.1:8000
       - 'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"apikey","apikey":"${VPN_CONTROL_API_KEY:?set it in .env}"}'
+      # Refresh the server list weekly, so rotations do not land on retired servers.
+      - UPDATER_PERIOD=168h
+    volumes:
+      - gluetun-data:/gluetun
     deploy:
       resources:
         limits:
@@ -29,7 +33,10 @@ services:
       retries: 5
       start_period: 30s
     networks:
-      - proxy
+      proxy:
+        gw_priority: 1
+      vpn-link:
+        ipv4_address: 172.31.250.2
     labels:
       # autoheal (below) restarts this container when the healthcheck above goes
       # unhealthy — needed because a stuck NordVPN server otherwise loops AUTH_FAILED
@@ -54,6 +61,47 @@ services:
       - "traefik.http.routers.mcp-youtube-transcript.middlewares=mcp-yt-ratelimit@docker,mcp-yt-auth@docker"
       - "traefik.http.services.mcp-youtube-transcript.loadbalancer.server.port=3003"
 
+  # Second exit IP. Every request runs over both VPNs at once and the first answer wins,
+  # so one blocked or dead VPN server is never visible to the user.
+  mcp-youtube-transcript-vpn-backup:
+    image: qmcgaw/gluetun:latest
+    container_name: mcp-youtube-transcript-vpn-backup
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=nordvpn
+      - VPN_TYPE=openvpn
+      - OPENVPN_USER=${NORDVPN_OPENVPN_USER}
+      - OPENVPN_PASSWORD=${NORDVPN_OPENVPN_PASSWORD}
+      - SERVER_COUNTRIES=${BACKUP_VPN_SERVER_COUNTRIES:-Netherlands}
+      # Only reachable on vpn-link, which has no other members, and both need the key.
+      - 'HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE={"auth":"apikey","apikey":"${VPN_CONTROL_API_KEY:?set it in .env}"}'
+      - HTTPPROXY=on
+      - HTTPPROXY_USER=mcp
+      - HTTPPROXY_PASSWORD=${VPN_CONTROL_API_KEY}
+      - UPDATER_PERIOD=168h
+    volumes:
+      - gluetun-backup-data:/gluetun
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.50"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "https://ipv4.icanhazip.com"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 30s
+    networks:
+      vpn-link:
+        ipv4_address: 172.31.250.3
+    labels:
+      - "autoheal=true"
+
   mcp-youtube-transcript:
     build: .
     container_name: mcp-youtube-transcript
@@ -68,13 +116,14 @@ services:
     environment:
       - MCP_DOMAIN=${MCP_DOMAIN}
       - VPN_CONTROL_API_KEY=${VPN_CONTROL_API_KEY}
+      - BACKUP_VPN_HOST=172.31.250.3
     volumes:
       - mcp-youtube-transcript-data:/data
     deploy:
       resources:
         limits:
-          memory: 512m
-          cpus: "0.50"
+          memory: 1g
+          cpus: "1.0"
     healthcheck:
       # Shares the VPN container's network namespace, so this also verifies the
       # tunnel is actually passing traffic, not just that the process is alive.
@@ -172,5 +221,14 @@ networks:
   proxy:
     external: true
 
+  # Private link between the two VPN containers, with fixed addresses because Docker's
+  # container names do not resolve while a tunnel is down.
+  vpn-link:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/29
+
 volumes:
   mcp-youtube-transcript-data:
+  gluetun-data:
+  gluetun-backup-data:
